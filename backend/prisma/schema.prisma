@@ -1,0 +1,434 @@
+// This is your Prisma schema file,
+// learn more about it in the docs: https://pris.ly/d/prisma-schema
+
+generator client {
+  provider     = "prisma-client"
+  output       = "../generated/prisma"
+  moduleFormat = "cjs"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+// =============================================================================
+// ENUMS
+// =============================================================================
+
+enum UserRole {
+  SUPER_ADMIN  // acesso total, multi-empresa
+  ADMIN        // admin de uma empresa
+  HR           // operador de RH
+}
+
+enum EmployeeStatus {
+  ONBOARDING
+  ACTIVE
+  INACTIVE
+}
+
+enum AppointmentStatus {
+  PENDING
+  PENDING_CONFIRMATION
+  CONFIRMED
+  CANCELLED
+  NO_AVAILABILITY
+}
+
+enum ClinicIntegrationMode {
+  API
+  WHATSAPP
+  FORM
+}
+
+enum ConversationActor {
+  EMPLOYEE
+  CLINIC
+}
+
+enum ConversationStateEnum {
+  // Lado funcionário
+  AWAITING_EMPLOYEE_AVAILABILITY
+  EMPLOYEE_AVAILABILITY_COLLECTED
+  AWAITING_EMPLOYEE_CONFIRMATION
+  EMPLOYEE_CONFIRMED
+  EMPLOYEE_DECLINED
+
+  // Lado clínica
+  AWAITING_CLINIC_SLOTS
+  CLINIC_SLOTS_COLLECTED
+  AWAITING_CLINIC_BOOKING_CONFIRM
+  CLINIC_BOOKING_CONFIRMED
+
+  // Terminais
+  COMPLETED
+  CANCELLED
+  FAILED
+}
+
+enum MessageDirection {
+  INBOUND   // recebida do usuário externo (funcionário ou clínica)
+  OUTBOUND  // enviada pelo agente
+}
+
+enum MessageChannel {
+  WHATSAPP
+  EMAIL
+  SYSTEM   // mensagem interna / log
+}
+
+enum SlotSource {
+  API_REST
+  WHATSAPP_PARSE
+  FORM_SHEET
+  MANUAL
+}
+
+enum ReminderType {
+  EMPLOYEE_NO_RESPONSE    // funcionário não respondeu
+  CLINIC_NO_RESPONSE      // clínica não respondeu
+  EXAM_REMINDER           // lembrete 24h antes do exame
+  HR_ALERT                // alerta para o RH intervir
+}
+
+enum ReminderStatus {
+  PENDING
+  SENT
+  CANCELLED
+}
+
+// =============================================================================
+// MULTI-TENANCY
+// =============================================================================
+
+/// Empresa cliente que usa o sistema (multi-tenant)
+model Company {
+  id          String   @id @default(cuid())
+  name        String
+  cnpj        String   @unique
+  logoUrl     String?
+  active      Boolean  @default(true)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  users       User[]
+  employees   Employee[]
+  clinics     CompanyClinic[]
+  settings    CompanySettings?
+
+  @@map("companies")
+}
+
+/// Usuário do painel (RH ou Admin)
+model User {
+  id          String   @id @default(cuid())
+  name        String
+  email       String   @unique
+  password    String   // hash bcrypt
+  role        UserRole @default(HR)
+  active      Boolean  @default(true)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  companyId   String?
+  company     Company? @relation(fields: [companyId], references: [id], onDelete: SetNull)
+
+  @@index([companyId])
+  @@map("users")
+}
+
+// =============================================================================
+// FUNCIONÁRIOS
+// =============================================================================
+
+/// Funcionário sendo admitido
+model Employee {
+  id          String          @id @default(cuid())
+  name        String
+  phone       String                        // formato: 5531999999999 (E.164)
+  email       String?
+  role        String                        // cargo / função
+  department  String?
+  status      EmployeeStatus  @default(ONBOARDING)
+  hiringDate  DateTime        @default(now())
+  createdAt   DateTime        @default(now())
+  updatedAt   DateTime        @updatedAt
+
+  companyId   String
+  company     Company         @relation(fields: [companyId], references: [id], onDelete: Restrict)
+
+  appointments       Appointment[]
+  conversationStates ConversationState[]
+
+  @@index([companyId, status])
+  @@index([phone])
+  @@map("employees")
+}
+
+// =============================================================================
+// CLÍNICAS
+// =============================================================================
+
+/// Clínica de saúde ocupacional
+model Clinic {
+  id              String                @id @default(cuid())
+  name            String
+  phone           String                // número WhatsApp da clínica
+  email           String?
+  address         String?
+  city            String?
+  state           String?
+  integrationMode ClinicIntegrationMode @default(WHATSAPP)
+  apiUrl          String?               // URL base para integração API
+  apiKey          String?               // chave de API (criptografada)
+  formSheetId     String?               // ID da planilha Google Sheets (modo FORM)
+  active          Boolean               @default(true)
+  createdAt       DateTime              @default(now())
+  updatedAt       DateTime              @updatedAt
+
+  companies          CompanyClinic[]
+  availabilitySlots  AvailabilitySlot[]
+  appointments       Appointment[]
+  conversationStates ConversationState[]
+
+  @@index([integrationMode])
+  @@map("clinics")
+}
+
+/// Relacionamento N:N entre Company e Clinic
+model CompanyClinic {
+  companyId   String
+  clinicId    String
+  preferred   Boolean  @default(false)
+  createdAt   DateTime @default(now())
+
+  company     Company  @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  clinic      Clinic   @relation(fields: [clinicId], references: [id], onDelete: Cascade)
+
+  @@id([companyId, clinicId])
+  @@map("company_clinics")
+}
+
+/// Slot de disponibilidade da clínica
+model AvailabilitySlot {
+  id          String     @id @default(cuid())
+  startsAt    DateTime
+  endsAt      DateTime
+  available   Boolean    @default(true)
+  source      SlotSource @default(MANUAL)
+  fetchedAt   DateTime   @default(now())
+  expiresAt   DateTime?
+
+  clinicId    String
+  clinic      Clinic     @relation(fields: [clinicId], references: [id], onDelete: Restrict)
+
+  appointment Appointment?
+
+  @@index([clinicId, available, startsAt])
+  @@index([startsAt])
+  @@map("availability_slots")
+}
+
+// =============================================================================
+// AGENDAMENTOS
+// =============================================================================
+
+/// Agendamento de exame admissional — entidade central
+model Appointment {
+  id                    String            @id @default(cuid())
+  status                AppointmentStatus @default(PENDING)
+  scheduledAt           DateTime?
+  examType              String            @default("Admissional")
+  notes                 String?
+  employeeAvailability  Json?
+  proposedSlot          Json?
+  confirmedAt           DateTime?
+  completedAt           DateTime?
+  cancelledAt           DateTime?
+  cancelReason          String?
+  failReason            String?
+  createdAt             DateTime          @default(now())
+  updatedAt             DateTime          @updatedAt
+
+  employeeId  String
+  employee    Employee          @relation(fields: [employeeId], references: [id], onDelete: Restrict)
+
+  clinicId    String?
+  clinic      Clinic?           @relation(fields: [clinicId], references: [id], onDelete: SetNull)
+
+  slotId      String?           @unique
+  slot        AvailabilitySlot? @relation(fields: [slotId], references: [id], onDelete: SetNull)
+
+  messages    Message[]
+  reminders   Reminder[]
+  agentRuns   AgentRun[]
+
+  @@index([employeeId, status])
+  @@index([clinicId, status])
+  @@index([scheduledAt])
+  @@map("appointments")
+}
+
+// =============================================================================
+// MÁQUINA DE ESTADOS — CONVERSAS WHATSAPP
+// =============================================================================
+
+/// Estado atual da conversa com um participante (funcionário ou clínica)
+model ConversationState {
+  id            String                @id @default(cuid())
+  actor         ConversationActor
+  phone         String
+  state         ConversationStateEnum @default(AWAITING_EMPLOYEE_AVAILABILITY)
+  context       Json                  @default("{}")
+  retryCount    Int                   @default(0)
+  lastMessageAt DateTime?
+  createdAt     DateTime              @default(now())
+  updatedAt     DateTime              @updatedAt
+
+  employeeId    String?
+  employee      Employee?             @relation(fields: [employeeId], references: [id], onDelete: SetNull)
+
+  clinicId      String?
+  clinic        Clinic?               @relation(fields: [clinicId], references: [id], onDelete: SetNull)
+
+  @@unique([phone, actor])
+  @@index([phone])
+  @@index([state])
+  @@map("conversation_states")
+}
+
+// =============================================================================
+// MENSAGENS
+// =============================================================================
+
+/// Log completo de todas as mensagens trocadas
+model Message {
+  id            String           @id @default(cuid())
+  direction     MessageDirection
+  channel       MessageChannel   @default(WHATSAPP)
+  from          String
+  to            String
+  body          String
+  parsedData    Json?
+  externalId    String?
+  sentAt        DateTime         @default(now())
+  deliveredAt   DateTime?
+  readAt        DateTime?
+  failed        Boolean          @default(false)
+  failReason    String?
+
+  appointmentId String
+  appointment   Appointment      @relation(fields: [appointmentId], references: [id], onDelete: Cascade)
+
+  @@index([appointmentId])
+  @@index([from])
+  @@index([sentAt])
+  @@map("messages")
+}
+
+// =============================================================================
+// EXECUÇÕES DO AGENTE
+// =============================================================================
+
+/// Registro de cada chamada ao Claude API (rastreabilidade + custo)
+model AgentRun {
+  id              String   @id @default(cuid())
+  action          String
+  systemPrompt    String?  @db.Text
+  userPrompt      String   @db.Text
+  response        String   @db.Text
+  inputTokens     Int      @default(0)
+  outputTokens    Int      @default(0)
+  latencyMs       Int      @default(0)
+  model           String   @default("claude-sonnet-4-6")
+  success         Boolean  @default(true)
+  errorMessage    String?
+  createdAt       DateTime @default(now())
+
+  appointmentId   String
+  appointment     Appointment @relation(fields: [appointmentId], references: [id], onDelete: Cascade)
+
+  @@index([appointmentId])
+  @@index([action])
+  @@index([createdAt])
+  @@map("agent_runs")
+}
+
+// =============================================================================
+// LEMBRETES E ALERTAS
+// =============================================================================
+
+/// Jobs agendados para follow-up e lembretes (gerenciados pelo BullMQ)
+model Reminder {
+  id            String         @id @default(cuid())
+  type          ReminderType
+  status        ReminderStatus @default(PENDING)
+  scheduledFor  DateTime
+  sentAt        DateTime?
+  cancelledAt   DateTime?
+
+  appointmentId String
+  appointment   Appointment    @relation(fields: [appointmentId], references: [id], onDelete: Cascade)
+
+  @@index([appointmentId])
+  @@index([status, scheduledFor])
+  @@map("reminders")
+}
+
+// =============================================================================
+// CONFIGURAÇÕES DO SISTEMA
+// =============================================================================
+
+/// Configurações por empresa
+model CompanySettings {
+  id                      String   @id @default(cuid())
+  defaultClinicId         String?
+  employeeGreeting        String   @default("Olá {name}! Sou o assistente de RH da {company}. Você foi contratado e precisamos agendar seu exame admissional. Qual sua disponibilidade esta semana?")
+  employeeConfirmTemplate String   @default("Ótimo! Tenho um horário disponível em {clinic} para {date} às {time}. Posso confirmar?")
+  examReminderTemplate    String   @default("Lembrete: seu exame admissional é amanhã ({date} às {time}) em {clinic} — {address}. Leve RG e CPF.")
+  noResponseHours         Int      @default(24)
+  maxRetries              Int      @default(3)
+  workingHoursStart       Int      @default(8)
+  workingHoursEnd         Int      @default(18)
+  updatedAt               DateTime @updatedAt
+
+  companyId   String   @unique
+  company     Company  @relation(fields: [companyId], references: [id], onDelete: Cascade)
+
+  @@map("company_settings")
+}
+
+/// Log de auditoria para ações críticas (sem FK para permitir log de entidades deletadas)
+model AuditLog {
+  id          String   @id @default(cuid())
+  userId      String?
+  companyId   String
+  action      String
+  entityType  String
+  entityId    String
+  before      Json?
+  after       Json?
+  ip          String?
+  createdAt   DateTime @default(now())
+
+  @@index([companyId, createdAt])
+  @@index([entityType, entityId])
+  @@map("audit_logs")
+}
+
+// =============================================================================
+// SESSÃO WHATSAPP
+// =============================================================================
+
+/// Persiste a sessão do Baileys entre restarts do container
+model WhatsAppSession {
+  id          String   @id @default(cuid())
+  companyId   String   @unique
+  sessionData Json
+  phone       String?
+  connected   Boolean  @default(false)
+  lastSyncAt  DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  @@map("whatsapp_sessions")
+}
